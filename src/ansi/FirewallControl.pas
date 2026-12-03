@@ -2,20 +2,20 @@
 License Agreement
 
 This content is subject to the Mozilla Public License Version 1.1 (the "License");
-You may not use this plugin except in compliance with the License. You may 
-obtain a copy of the License at http://www.mozilla.org/MPL. 
+you may not use this plugin except in compliance with the License. You may
+obtain a copy of the License at http://www.mozilla.org/MPL.
 
-Alternatively, you may redistribute this library, use and/or modify it 
-under the terms of the GNU Lesser General Public License as published 
-by the Free Software Foundation; either version 2.1 of the License, 
-or (at your option) any later version. You may obtain a copy 
-of the LGPL at www.gnu.org/copyleft. 
+Alternatively, you may redistribute this library, use and/or modify it
+under the terms of the GNU Lesser General Public License as published
+by the Free Software Foundation; either version 2.1 of the License,
+or (at your option) any later version. You may obtain a copy
+of the LGPL at www.gnu.org/copyleft.
 
-Software distributed under the License is distributed on an "AS IS" basis, 
-WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License 
-for the specific language governing rights and limitations under the License. 
+Software distributed under the License is distributed on an "AS IS" basis,
+WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License
+for the specific language governing rights and limitations under the License.
 
-The original code is FirewallControl.pas, released April 16, 2007. 
+The original code is FirewallControl.pas, released April 16, 2007.
 
 The initial developer of the original code is Speed7811 (https://github.com/Speed7811).
 
@@ -26,7 +26,7 @@ unit FirewallControl;
 interface
 
 uses
-  NetFwTypeLib_TLB, ComObj, ActiveX, Variants, SysUtils, ServiceControl;
+  Windows, NetFwTypeLib_TLB, ComObj, ActiveX, Variants, SysUtils, ServiceControl;
 
 type
   NET_FW_IP_VERSION = (
@@ -87,14 +87,14 @@ type
     NET_FW_ICMP_V6_INBOUND_ECHO_REQUEST = $00000080,
     NET_FW_ICMP_V6_REDIRECT = $00000089
   );
-  
+
   { Functions for Windows Firewall }
   function AddPort(Port: Integer; Name: String; Protocol: NET_FW_IP_PROTOCOL;
     Scope: NET_FW_SCOPE; IpVersion: NET_FW_IP_VERSION; RemoteAddresses: String;
     Enabled: Boolean): HRESULT;
   function RemovePort(Port: Integer; Protocol: NET_FW_IP_PROTOCOL): HRESULT;
   function AddApplication(Name: String; BinaryPath: String; Scope: NET_FW_SCOPE;
-    IpVersion: NET_FW_IP_VERSION; RemoteAdresses: String; Enabled: Boolean): HRESULT;
+    IpVersion: NET_FW_IP_VERSION; RemoteAddresses: String; Enabled: Boolean): HRESULT;
   function RemoveApplication(BinaryPath: String): HRESULT;
   function IsPortAdded(Port: Integer; Protocol: NET_FW_IP_PROTOCOL;
     var Added: Boolean): HRESULT;
@@ -111,8 +111,8 @@ type
   function AreExceptionsNotAllowed(var NotAllowed: Boolean): HRESULT;
   function EnableDisableNotifications(Enabled: Boolean): HRESULT;
   function AreNotificationsEnabled(var Enabled: Boolean): HRESULT;
-  function IsFirewallServiceRunning(var IsRunning: Boolean): Boolean;
-  function StartStopFirewallService(StartService: Boolean): Boolean;
+  function IsFirewallServiceRunning(var IsRunning: Boolean): Integer;
+  function StartStopFirewallService(StartService: Boolean): Integer;
   function RestoreDefaults: HRESULT;
   function AllowDisallowIcmpOutboundDestinationUnreachable(Allow: Boolean): HRESULT;
   function AllowDisallowIcmpRedirect(Allow: Boolean): HRESULT;
@@ -147,21 +147,274 @@ const
   FW_RULE_NAME = 'HNetCfg.FWRule';
   FW_SERVICE_XP_WIN2003 = 'SharedAccess';
   FW_SERVICE_VISTA = 'MpsSvc';
-  DEFAULT_SERVICE_TIMEOUT = 30000;
-  
-function CreateWideString(Value: String): PWideChar;
-var
-  WideValue: PWideChar;
-begin
-  GetMem(WideValue, Length(Value) * SizeOf(WideChar) + 1);
-  StringToWideChar(Value, WideValue, Length(Value) * SizeOf(WideChar) + 1);
+  FW_SERVICE_TIMEOUT_SECONDS = 30;
+  MAX_RULE_REMOVALS = 1000;
 
-  Result := WideValue;
+type
+  TFwProfiles = array of INetFwProfile;
+  TProfileSetting = procedure(Profile: INetFwProfile; Value: Boolean);
+
+function ExceptionToHResult(E: Exception): HRESULT;
+begin
+  if E is EOleSysError then
+    Result := EOleSysError(E).ErrorCode
+  else
+    Result := E_FAIL;
+
+  if Result = S_OK then
+    Result := E_FAIL;
 end;
 
-procedure FreeWideString(Value: PWideChar);
+function VariantToBoolean(const Value: OleVariant): Boolean;
 begin
-  FreeMem(Value);
+  if VarIsNull(Value) or VarIsEmpty(Value) then
+    Result := False
+  else
+    Result := Boolean(Value);
+end;
+
+function CreateFwMgr: INetFwMgr;
+begin
+  Result := CreateOleObject(FW_MGR_CLASS_NAME) as INetFwMgr;
+end;
+
+function CreateFwPolicy2: INetFwPolicy2;
+begin
+  Result := CreateOleObject(FW_POLICY2_NAME) as INetFwPolicy2;
+end;
+
+function GetCurrentProfile(FwMgr: INetFwMgr): INetFwProfile;
+begin
+  Result := FwMgr.LocalPolicy.CurrentProfile;
+end;
+
+function GetChangeProfiles(FwMgr: INetFwMgr): TFwProfiles;
+var
+  Profiles: TFwProfiles;
+  ProfileTypes: array[0..1] of NET_FW_PROFILE_TYPE_;
+  Profile: INetFwProfile;
+  i: Integer;
+begin
+  Profiles := nil;
+  SetLength(Profiles, 1);
+  Profiles[0] := GetCurrentProfile(FwMgr);
+
+  ProfileTypes[0] := NET_FW_PROFILE_DOMAIN;
+  ProfileTypes[1] := NET_FW_PROFILE_STANDARD;
+
+  for i := Low(ProfileTypes) to High(ProfileTypes) do
+  begin
+    try
+      Profile := FwMgr.LocalPolicy.GetProfileByType(ProfileTypes[i]);
+
+      if (Profile <> nil) and (Profile.Type_ <> Profiles[0].Type_) then
+      begin
+        SetLength(Profiles, Length(Profiles) + 1);
+        Profiles[High(Profiles)] := Profile;
+      end;
+    except
+      Profile := nil;
+    end;
+  end;
+
+  Result := Profiles;
+end;
+
+function ChangeAllProfiles(Setting: TProfileSetting; Value: Boolean): HRESULT;
+var
+  Profiles: TFwProfiles;
+  i: Integer;
+begin
+  Profiles := nil;
+  Result := S_OK;
+
+  try
+    Profiles := GetChangeProfiles(CreateFwMgr);
+
+    for i := 0 to High(Profiles) do
+    begin
+      try
+        Setting(Profiles[i], Value);
+      except
+        if i = 0 then
+          raise;
+      end;
+    end;
+  except
+    on E: Exception do
+      Result := ExceptionToHResult(E);
+  end;
+end;
+
+function FindOpenPort(Profile: INetFwProfile; Port: Integer; Protocol: NET_FW_IP_PROTOCOL;
+  var OpenPort: INetFwOpenPort): HRESULT;
+var
+  Instances: IEnumVariant;
+  Item: OleVariant;
+  Fetched: Cardinal;
+  Candidate: INetFwOpenPort;
+  Status: HRESULT;
+begin
+  Result := S_OK;
+  OpenPort := nil;
+
+  Instances := Profile.GloballyOpenPorts.Get__NewEnum as IEnumVariant;
+
+  repeat
+    Item := Unassigned;
+    Status := Instances.Next(1, Item, Fetched);
+
+    if Status = S_OK then
+    begin
+      Candidate := IUnknown(Item) as INetFwOpenPort;
+
+      if (Candidate.Port = Port) and (Candidate.Protocol = TOleEnum(Protocol)) then
+        OpenPort := Candidate;
+    end
+    else if Status < 0 then
+      Result := Status;
+  until (Status <> S_OK) or (OpenPort <> nil);
+end;
+
+function FindApplication(Profile: INetFwProfile; BinaryPath: String;
+  var Application: INetFwAuthorizedApplication): HRESULT;
+var
+  Instances: IEnumVariant;
+  Item: OleVariant;
+  Fetched: Cardinal;
+  Candidate: INetFwAuthorizedApplication;
+  Status: HRESULT;
+begin
+  Result := S_OK;
+  Application := nil;
+
+  Instances := Profile.AuthorizedApplications.Get__NewEnum as IEnumVariant;
+
+  repeat
+    Item := Unassigned;
+    Status := Instances.Next(1, Item, Fetched);
+
+    if Status = S_OK then
+    begin
+      Candidate := IUnknown(Item) as INetFwAuthorizedApplication;
+
+      if AnsiSameText(Candidate.ProcessImageFileName, BinaryPath) then
+        Application := Candidate;
+    end
+    else if Status < 0 then
+      Result := Status;
+  until (Status <> S_OK) or (Application <> nil);
+end;
+
+function FindRule(FwPolicy2: INetFwPolicy2; Name: String; var RuleName: WideString;
+  var Found: Boolean): HRESULT;
+var
+  Instances: IEnumVariant;
+  Item: OleVariant;
+  Fetched: Cardinal;
+  Candidate: INetFwRule;
+  Status: HRESULT;
+begin
+  Result := S_OK;
+  Found := False;
+  RuleName := '';
+
+  Instances := FwPolicy2.Rules.Get__NewEnum as IEnumVariant;
+
+  repeat
+    Item := Unassigned;
+    Status := Instances.Next(1, Item, Fetched);
+
+    if Status = S_OK then
+    begin
+      Candidate := IUnknown(Item) as INetFwRule;
+
+      if AnsiSameText(Candidate.Name, Name) then
+      begin
+        RuleName := Candidate.Name;
+        Found := True;
+      end;
+    end
+    else if Status < 0 then
+      Result := Status;
+  until (Status <> S_OK) or Found;
+end;
+
+function IsScopeValid(Scope: NET_FW_SCOPE; RemoteAddresses: String): Boolean;
+begin
+  case Scope of
+    NET_FW_SCOPE_ALL, NET_FW_SCOPE_LOCAL_SUBNET:
+      Result := True;
+    NET_FW_SCOPE_CUSTOM:
+      Result := RemoteAddresses <> '';
+  else
+    Result := False;
+  end;
+end;
+
+procedure SetFirewallEnabled(Profile: INetFwProfile; Value: Boolean);
+begin
+  Profile.FirewallEnabled := Value;
+end;
+
+procedure SetExceptionsNotAllowed(Profile: INetFwProfile; Value: Boolean);
+begin
+  Profile.ExceptionsNotAllowed := Value;
+end;
+
+procedure SetNotificationsEnabled(Profile: INetFwProfile; Value: Boolean);
+begin
+  Profile.NotificationsDisabled := not Value;
+end;
+
+procedure SetIcmpOutboundDestinationUnreachable(Profile: INetFwProfile; Value: Boolean);
+begin
+  Profile.IcmpSettings.AllowOutboundDestinationUnreachable := Value;
+end;
+
+procedure SetIcmpRedirect(Profile: INetFwProfile; Value: Boolean);
+begin
+  Profile.IcmpSettings.AllowRedirect := Value;
+end;
+
+procedure SetIcmpInboundEchoRequest(Profile: INetFwProfile; Value: Boolean);
+begin
+  Profile.IcmpSettings.AllowInboundEchoRequest := Value;
+end;
+
+procedure SetIcmpOutboundTimeExceeded(Profile: INetFwProfile; Value: Boolean);
+begin
+  Profile.IcmpSettings.AllowOutboundTimeExceeded := Value;
+end;
+
+procedure SetIcmpOutboundParameterProblem(Profile: INetFwProfile; Value: Boolean);
+begin
+  Profile.IcmpSettings.AllowOutboundParameterProblem := Value;
+end;
+
+procedure SetIcmpOutboundSourceQuench(Profile: INetFwProfile; Value: Boolean);
+begin
+  Profile.IcmpSettings.AllowOutboundSourceQuench := Value;
+end;
+
+procedure SetIcmpInboundRouterRequest(Profile: INetFwProfile; Value: Boolean);
+begin
+  Profile.IcmpSettings.AllowInboundRouterRequest := Value;
+end;
+
+procedure SetIcmpInboundTimestampRequest(Profile: INetFwProfile; Value: Boolean);
+begin
+  Profile.IcmpSettings.AllowInboundTimestampRequest := Value;
+end;
+
+procedure SetIcmpInboundMaskRequest(Profile: INetFwProfile; Value: Boolean);
+begin
+  Profile.IcmpSettings.AllowInboundMaskRequest := Value;
+end;
+
+procedure SetIcmpOutboundPacketTooBig(Profile: INetFwProfile; Value: Boolean);
+begin
+  Profile.IcmpSettings.AllowOutboundPacketTooBig := Value;
 end;
 
 function AdvAddRule(Name: String; Description: String;
@@ -170,132 +423,100 @@ function AdvAddRule(Name: String; Description: String;
   ApplicationName: String; ServiceName: String; IcmpTypesAndCodes: String;
   Group: String; LocalPorts: String; RemotePorts: String;
   LocalAddress: String; RemoteAddress: String): HRESULT;
-const
-  NET_FW_GROUPING = '@firewallapi.dll,-23255';
 var
-  FwPolicy2Disp: IDispatch;
   FwPolicy2: INetFwPolicy2;
-  FwRuleDisp: IDispatch;
   FwRule: INetFwRule;
 begin
   Result := S_OK;
 
   try
-    FwPolicy2Disp := CreateOleObject(FW_POLICY2_NAME);
-    try
-      FwPolicy2 := INetFwPolicy2(FwPolicy2Disp);
+    FwPolicy2 := CreateFwPolicy2;
+    FwRule := CreateOleObject(FW_RULE_NAME) as INetFwRule;
 
-      FwRuleDisp := CreateOleObject(FW_RULE_NAME);
-      try
-        FwRule := INetFwRule(FwRuleDisp);
-        FwRule.Name := Name;
-        FwRule.Description := Description;
-        FwRule.Protocol := Integer(Protocol);
-        FwRule.Direction := Integer(Direction);
-        FwRule.Enabled := Enabled;
-        FwRule.Profiles := Integer(Profile);
-        FwRule.Action := TOleEnum(Action);
+    FwRule.Name := Name;
+    FwRule.Description := Description;
+    FwRule.Protocol := Integer(Protocol);
+    FwRule.Direction := Integer(Direction);
+    FwRule.Enabled := Enabled;
+    FwRule.Profiles := Integer(Profile);
+    FwRule.Action := TOleEnum(Action);
 
-        if ApplicationName <> '' then
-          FwRule.ApplicationName := ApplicationName;
+    if ApplicationName <> '' then
+      FwRule.ApplicationName := ApplicationName;
 
-        if ServiceName <> '' then
-          FwRule.ServiceName := ServiceName; 
+    if ServiceName <> '' then
+      FwRule.ServiceName := ServiceName;
 
-        if IcmpTypesAndCodes <> '' then
-          FwRule.IcmpTypesAndCodes := IcmpTypesAndCodes;
+    if IcmpTypesAndCodes <> '' then
+      FwRule.IcmpTypesAndCodes := IcmpTypesAndCodes;
 
-        if Group <> '' then
-          FwRule.Grouping := Group 
-        else
-          FwRule.Grouping := NET_FW_GROUPING;
-          
-        if LocalPorts <> '' then
-          FwRule.LocalPorts := LocalPorts;
+    if Group <> '' then
+      FwRule.Grouping := Group;
 
-        if RemotePorts <> '' then
-          FwRule.RemotePorts := RemotePorts;
+    if LocalPorts <> '' then
+      FwRule.LocalPorts := LocalPorts;
 
-        if LocalAddress <> '' then
-          FwRule.LocalAddresses := LocalAddress;
+    if RemotePorts <> '' then
+      FwRule.RemotePorts := RemotePorts;
 
-        if RemoteAddress <> '' then
-          FwRule.RemoteAddresses := RemoteAddress;
-                    
-        FwPolicy2.Rules.Add(FwRule);
-      finally
-        FwRuleDisp := Unassigned;
-      end;
-    finally
-      FwPolicy2Disp := Unassigned;
-    end;
+    if LocalAddress <> '' then
+      FwRule.LocalAddresses := LocalAddress;
 
+    if RemoteAddress <> '' then
+      FwRule.RemoteAddresses := RemoteAddress;
+
+    FwPolicy2.Rules.Add(FwRule);
   except
-    on E:EOleSysError do
-     begin
-       Result := E.ErrorCode;
-     end;
+    on E: Exception do
+      Result := ExceptionToHResult(E);
   end;
 end;
 
 function AdvRemoveRule(Name: String): HRESULT;
 var
-  FwPolicy2Disp: IDispatch;
   FwPolicy2: INetFwPolicy2;
+  RuleName: WideString;
+  Found: Boolean;
+  Removals: Integer;
 begin
-  Result := S_OK;
-
   try
-    FwPolicy2Disp := CreateOleObject(FW_POLICY2_NAME);
-    try
-      FwPolicy2 := INetFwPolicy2(FwPolicy2Disp);
-      FwPolicy2.Rules.Remove(Name);
-    finally
-      FwPolicy2Disp := Unassigned;
-    end;
+    FwPolicy2 := CreateFwPolicy2;
+    Removals := 0;
 
+    repeat
+      Result := FindRule(FwPolicy2, Name, RuleName, Found);
+
+      if (Result = S_OK) and Found then
+      begin
+        if Removals >= MAX_RULE_REMOVALS then
+          Result := E_FAIL
+        else
+        begin
+          FwPolicy2.Rules.Remove(RuleName);
+          Inc(Removals);
+        end;
+      end;
+    until (Result <> S_OK) or not Found;
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+      Result := ExceptionToHResult(E);
   end;
 end;
 
 function AdvExistsRule(Name: String; var Exists: Boolean): HRESULT;
 var
-  FwPolicy2Disp: IDispatch;
-  FwPolicy2: INetFwPolicy2;
-  FwRule: INetFwRule;
-  FwRuleInstances: IEnumVariant;
-  TempFwRuleObj: OleVariant;
-  TempObjValue: Cardinal;
-  EnumerateNext: Boolean;
+  RuleName: WideString;
 begin
-  Result := S_OK;
-  EnumerateNext := True;
+  Exists := False;
 
   try
-    FwPolicy2Disp := CreateOleObject(FW_POLICY2_NAME);
-    try
-      FwPolicy2 := INetFwPolicy2(FwPolicy2Disp);
-
-      FwRuleInstances := FwPolicy2.Rules.Get__NewEnum as IEnumVariant;
-
-      while EnumerateNext and not Exists do
-        if FwRuleInstances.Next(1, TempFwRuleObj, TempObjValue) <> 0 then
-          EnumerateNext := False
-        else
-        begin
-          FwRule := IUnknown(TempFwRuleObj) as INetFwRule;
-
-          Exists := LowerCase(FwRule.Name) = LowerCase(Name);
-        end;
-    finally
-      FwPolicy2Disp := Unassigned;
-    end;
-
+    Result := FindRule(CreateFwPolicy2, Name, RuleName, Exists);
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+    begin
+      Exists := False;
+      Result := ExceptionToHResult(E);
+    end;
   end;
 end;
 
@@ -303,910 +524,517 @@ function AddPort(Port: Integer; Name: String; Protocol: NET_FW_IP_PROTOCOL;
   Scope: NET_FW_SCOPE; IpVersion: NET_FW_IP_VERSION; RemoteAddresses: String;
   Enabled: Boolean): HRESULT;
 var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
-  FwOpenPortDisp: IDispatch;
+  Profiles: TFwProfiles;
   FwOpenPort: INetFwOpenPort;
-  RemoteAddressesW: PWideChar;
+  i: Integer;
 begin
+  Profiles := nil;
   Result := S_OK;
 
+  if not IsScopeValid(Scope, RemoteAddresses) then
+  begin
+    Result := E_INVALIDARG;
+    Exit;
+  end;
+
   try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
+    Profiles := GetChangeProfiles(CreateFwMgr);
 
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-
-      FwOpenPortDisp := CreateOleObject(FW_OPENPORT_CLASS_NAME);
+    for i := 0 to High(Profiles) do
+    begin
       try
-        FwOpenPort := INetFwOpenPort(FwOpenPortDisp);
+        FwOpenPort := CreateOleObject(FW_OPENPORT_CLASS_NAME) as INetFwOpenPort;
 
-        GetMem(RemoteAddressesW, Length(RemoteAddresses) * SizeOf(WideChar) + 1);
-        try
-          StringToWideChar(RemoteAddresses, RemoteAddressesW, Length(RemoteAddresses) * SizeOf(WideChar) + 1);
+        FwOpenPort.Port := Port;
+        FwOpenPort.Name := Name;
+        FwOpenPort.Protocol := TOleEnum(Protocol);
 
-          FwOpenPort.Port := Port;
-          FwOpenPort.Name := Name;
-          FwOpenPort.Protocol := TOleEnum(Protocol);
+        if Scope = NET_FW_SCOPE_CUSTOM then
+          FwOpenPort.RemoteAddresses := RemoteAddresses
+        else
+          FwOpenPort.Scope := TOleEnum(Scope);
 
-          if (Scope = NET_FW_SCOPE_ALL) or (Scope = NET_FW_SCOPE_LOCAL_SUBNET) then
-            FwOpenPort.Scope := TOleEnum(Scope)
-          else
-            FwOpenPort.RemoteAddresses := RemoteAddressesW;
+        FwOpenPort.IpVersion := TOleEnum(IpVersion);
+        FwOpenPort.Enabled := Enabled;
 
-          FwOpenPort.IpVersion := TOleEnum(IpVersion);
-          FwOpenPort.Enabled := Enabled;
-
-          FwProfile.GloballyOpenPorts.Add(FwOpenPort);
-
-        finally
-          FreeMem(RemoteAddressesW);
-        end;
-
-      finally
-        FwOpenPortDisp := Unassigned;
+        Profiles[i].GloballyOpenPorts.Add(FwOpenPort);
+      except
+        if i = 0 then
+          raise;
       end;
-    finally
-      FwMgrDisp := Unassigned;
     end;
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+      Result := ExceptionToHResult(E);
   end;
 end;
 
 function RemovePort(Port: Integer; Protocol: NET_FW_IP_PROTOCOL): HRESULT;
 var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
+  Profiles: TFwProfiles;
+  i: Integer;
 begin
+  Profiles := nil;
   Result := S_OK;
 
   try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
+    Profiles := GetChangeProfiles(CreateFwMgr);
 
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwProfile.GloballyOpenPorts.Remove(Port, TOleEnum(Protocol));
-    finally
-      FwMgrDisp := Unassigned;
+    for i := 0 to High(Profiles) do
+    begin
+      try
+        Profiles[i].GloballyOpenPorts.Remove(Port, TOleEnum(Protocol));
+      except
+        if i = 0 then
+          raise;
+      end;
     end;
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+      Result := ExceptionToHResult(E);
   end;
 end;
 
 function AddApplication(Name: String; BinaryPath: String; Scope: NET_FW_SCOPE;
-  IpVersion: NET_FW_IP_VERSION; RemoteAdresses: String;
+  IpVersion: NET_FW_IP_VERSION; RemoteAddresses: String;
   Enabled: Boolean): HRESULT;
 var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
-  FwAppDisp: IDispatch;
+  Profiles: TFwProfiles;
   FwApp: INetFwAuthorizedApplication;
-  RemoteAddressesW: PWideChar;
+  i: Integer;
 begin
+  Profiles := nil;
   Result := S_OK;
 
+  if not IsScopeValid(Scope, RemoteAddresses) then
+  begin
+    Result := E_INVALIDARG;
+    Exit;
+  end;
+
   try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
+    Profiles := GetChangeProfiles(CreateFwMgr);
 
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-
-      FwAppDisp := CreateOleObject(FW_AUTHORIZED_APPLICATION);
+    for i := 0 to High(Profiles) do
+    begin
       try
-        FwApp := INetFwAuthorizedApplication(FwAppDisp);
+        FwApp := CreateOleObject(FW_AUTHORIZED_APPLICATION) as INetFwAuthorizedApplication;
 
-        GetMem(RemoteAddressesW, Length(RemoteAdresses) * SizeOf(WideChar) + 1);
-        try
-          StringToWideChar(RemoteAdresses, RemoteAddressesW, Length(RemoteAdresses) * SizeOf(WideChar) + 1);
+        FwApp.Name := Name;
+        FwApp.ProcessImageFileName := BinaryPath;
 
-          FwApp.Name := Name;
-          FwApp.ProcessImageFileName := BinaryPath;
+        if Scope = NET_FW_SCOPE_CUSTOM then
+          FwApp.RemoteAddresses := RemoteAddresses
+        else
+          FwApp.Scope := TOleEnum(Scope);
 
-          if (Scope = NET_FW_SCOPE_ALL) or (Scope = NET_FW_SCOPE_LOCAL_SUBNET) then
-            FwApp.Scope := TOleEnum(Scope)
-          else
-            FwApp.RemoteAddresses := RemoteAddressesW;
+        FwApp.IpVersion := TOleEnum(IpVersion);
+        FwApp.Enabled := Enabled;
 
-          FwApp.IpVersion := TOleEnum(IpVersion);
-          FwApp.Enabled := Enabled;
-
-          FwProfile.AuthorizedApplications.Add(FwApp);
-
-        finally
-          FreeMem(RemoteAddressesW)
-        end;
-      finally
-        FwAppDisp := Unassigned;
+        Profiles[i].AuthorizedApplications.Add(FwApp);
+      except
+        if i = 0 then
+          raise;
       end;
-    finally
-      FwMgrDisp := Unassigned;
     end;
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+      Result := ExceptionToHResult(E);
   end;
 end;
 
 function RemoveApplication(BinaryPath: String): HRESULT;
 var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
+  Profiles: TFwProfiles;
+  i: Integer;
 begin
-   Result := S_OK;
+  Profiles := nil;
+  Result := S_OK;
 
-   try
-     FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-     try
-       FwMgr := INetFwMgr(FwMgrDisp);
+  try
+    Profiles := GetChangeProfiles(CreateFwMgr);
 
-       FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-       FwProfile.AuthorizedApplications.Remove(BinaryPath);
-     finally
-       FwMgrDisp := Unassigned;
-     end; 
-   except 
-     on E:EOleSysError do 
-       Result := E.ErrorCode;
-   end;
+    for i := 0 to High(Profiles) do
+    begin
+      try
+        Profiles[i].AuthorizedApplications.Remove(BinaryPath);
+      except
+        if i = 0 then
+          raise;
+      end;
+    end;
+  except
+    on E: Exception do
+      Result := ExceptionToHResult(E);
+  end;
 end;
 
 function IsPortAdded(Port: Integer; Protocol: NET_FW_IP_PROTOCOL;
   var Added: Boolean): HRESULT;
 var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
   FwOpenPort: INetFwOpenPort;
-  FwOpenPortInstances: IEnumVariant;
-  TempFwPortObj: OleVariant;
-  TempObjValue: Cardinal;
-  EnumerateNext: Boolean;
 begin
-  Result := S_OK;
   Added := False;
-  EnumerateNext := True;
 
   try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
-
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwOpenPortInstances := FwProfile.GloballyOpenPorts.Get__NewEnum as IEnumVariant;
-
-      while EnumerateNext and not Added do
-        if FwOpenPortInstances.Next(1, TempFwPortObj, TempObjValue) <> 0 then
-          EnumerateNext := False
-        else
-        begin
-          FwOpenPort := IUnknown(TempFwPortObj) as INetFwOpenPort;
-
-          Added := (FwOpenPort.Port = Port) and (FwOpenPort.Protocol = TOleEnum(Protocol))
-        end;
-
-    finally
-      FwMgrDisp := Unassigned;
-    end;
+    Result := FindOpenPort(GetCurrentProfile(CreateFwMgr), Port, Protocol, FwOpenPort);
+    Added := FwOpenPort <> nil;
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+    begin
+      Added := False;
+      Result := ExceptionToHResult(E);
+    end;
   end;
 end;
 
 function IsApplicationAdded(BinaryPath: String; var Added: Boolean): HRESULT;
 var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
   FwApp: INetFwAuthorizedApplication;
-  FwAppInstances: IEnumVariant;
-  TempFwApp: OleVariant;
-  TempObjValue: Cardinal;
-  EnumerateNext: Boolean;
 begin
-  Result := S_OK;
   Added := False;
-  EnumerateNext := True;
 
   try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
-
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwAppInstances := FwProfile.AuthorizedApplications.Get__NewEnum as IEnumVariant;
-
-      while EnumerateNext and not Added do
-        if FwAppInstances.Next(1, TempFwApp, TempObjValue) <> 0 then
-          EnumerateNext := False
-        else
-        begin
-          FwApp := IUnknown(TempFwApp) as INetFwAuthorizedApplication;
-
-          Added := LowerCase(FwApp.ProcessImageFileName) = LowerCase(BinaryPath)
-        end;
-
-    finally
-      FwMgrDisp := Unassigned;
-    end;
+    Result := FindApplication(GetCurrentProfile(CreateFwMgr), BinaryPath, FwApp);
+    Added := FwApp <> nil;
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+    begin
+      Added := False;
+      Result := ExceptionToHResult(E);
+    end;
   end;
 end;
 
 function IsPortEnabled(Port: Integer; Protocol: NET_FW_IP_PROTOCOL;
   var Enabled: Boolean): HRESULT;
 var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
   FwOpenPort: INetFwOpenPort;
-  FwOpenPortInstances: IEnumVariant;
-  TempFwPortObj: OleVariant;
-  TempObjValue: Cardinal;
-  EnumerateNext: Boolean;
 begin
-  Result := S_OK;
   Enabled := False;
-  EnumerateNext := True;
 
   try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-     FwMgr := INetFwMgr(FwMgrDisp);
+    Result := FindOpenPort(GetCurrentProfile(CreateFwMgr), Port, Protocol, FwOpenPort);
 
-     FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-     FwOpenPortInstances := FwProfile.GloballyOpenPorts.Get__NewEnum as IEnumVariant;
-
-     while EnumerateNext do
-       if FwOpenPortInstances.Next(1, TempFwPortObj, TempObjValue) <> 0 then
-         EnumerateNext := False
-       else
-       begin
-         FwOpenPort := IUnknown(TempFwPortObj) as INetFwOpenPort;
-
-         if (FwOpenPort.Port = Port) and (FwOpenPort.Protocol = TOleEnum(Protocol)) then
-         begin
-           Enabled := FwOpenPort.Enabled;
-           EnumerateNext := False;
-         end;
-
-       end;
-
-    finally
-     FwMgrDisp := Unassigned;
-    end;
+    if FwOpenPort <> nil then
+      Enabled := FwOpenPort.Enabled;
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+    begin
+      Enabled := False;
+      Result := ExceptionToHResult(E);
+    end;
   end;
 end;
 
 function IsApplicationEnabled(BinaryPath: String;
   var Enabled: Boolean): HRESULT;
 var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
   FwApp: INetFwAuthorizedApplication;
-  FwAppInstances: IEnumVariant;
-  TempFwApp: OleVariant;
-  TempObjValue: Cardinal;
-  EnumerateNext: Boolean;
 begin
-  Result := S_OK;
   Enabled := False;
-  EnumerateNext := True;
 
   try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
+    Result := FindApplication(GetCurrentProfile(CreateFwMgr), BinaryPath, FwApp);
 
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwAppInstances := FwProfile.AuthorizedApplications.Get__NewEnum as IEnumVariant;
-
-      while EnumerateNext do
-       if FwAppInstances.Next(1, TempFwApp, TempObjValue) <> 0 then
-         EnumerateNext := False
-       else
-       begin
-         FwApp := IUnknown(TempFwApp) as INetFwAuthorizedApplication;
-
-         if LowerCase(FwApp.ProcessImageFileName) = LowerCase(BinaryPath) then
-         begin
-           Enabled := FwApp.Enabled;
-           EnumerateNext := False;
-         end;
-
-       end;
-
-    finally
-     FwMgrDisp := Unassigned;
-    end;
+    if FwApp <> nil then
+      Enabled := FwApp.Enabled;
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+    begin
+      Enabled := False;
+      Result := ExceptionToHResult(E);
+    end;
   end;
 end;
 
 function EnableDisablePort(Port: Integer; Protocol: NET_FW_IP_PROTOCOL;
   Enabled: Boolean): HRESULT;
 var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
+  Profiles: TFwProfiles;
   FwOpenPort: INetFwOpenPort;
-  FwOpenPortInstances: IEnumVariant;
-  TempFwPortObj: OleVariant;
-  TempObjValue: Cardinal;
-  EnumerateNext: Boolean;
+  SearchResult: HRESULT;
+  Found: Boolean;
+  i: Integer;
 begin
-  Result := S_FALSE;
-  EnumerateNext := True;
+  Profiles := nil;
+  Found := False;
 
   try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-     FwMgr := INetFwMgr(FwMgrDisp);
+    Profiles := GetChangeProfiles(CreateFwMgr);
 
-     FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-     FwOpenPortInstances := FwProfile.GloballyOpenPorts.Get__NewEnum as IEnumVariant;
+    for i := 0 to High(Profiles) do
+    begin
+      try
+        SearchResult := FindOpenPort(Profiles[i], Port, Protocol, FwOpenPort);
 
-     while EnumerateNext do
-       if FwOpenPortInstances.Next(1, TempFwPortObj, TempObjValue) <> 0 then
-         EnumerateNext := False
-       else
-       begin
-         FwOpenPort := IUnknown(TempFwPortObj) as INetFwOpenPort;
+        if (SearchResult <> S_OK) and (i = 0) then
+          OleCheck(SearchResult);
 
-         if (FwOpenPort.Port = Port) and (FwOpenPort.Protocol = TOleEnum(Protocol)) then
-         begin
-           FwOpenPort.Enabled := Enabled;
-           EnumerateNext := False;
-           Result := S_OK;
-         end;
-       end;
-
-    finally
-     FwMgrDisp := Unassigned;
+        if FwOpenPort <> nil then
+        begin
+          FwOpenPort.Enabled := Enabled;
+          Found := True;
+        end;
+      except
+        if i = 0 then
+          raise;
+      end;
     end;
+
+    if Found then
+      Result := S_OK
+    else
+      Result := S_FALSE;
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+      Result := ExceptionToHResult(E);
   end;
 end;
 
 function EnableDisableApplication(BinaryPath: String; Enabled: Boolean): HRESULT;
 var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
+  Profiles: TFwProfiles;
   FwApp: INetFwAuthorizedApplication;
-  FwAppInstances: IEnumVariant;
-  TempFwApp: OleVariant;
-  TempObjValue: Cardinal;
-  EnumerateNext: Boolean;
+  SearchResult: HRESULT;
+  Found: Boolean;
+  i: Integer;
 begin
-  Result := S_FALSE;
-  EnumerateNext := True;
+  Profiles := nil;
+  Found := False;
 
   try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
+    Profiles := GetChangeProfiles(CreateFwMgr);
 
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwAppInstances := FwProfile.AuthorizedApplications.Get__NewEnum as IEnumVariant;
-      
-      while EnumerateNext do
-       if FwAppInstances.Next(1, TempFwApp, TempObjValue) <> 0 then
-         EnumerateNext := False
-       else
-       begin
-         FwApp := IUnknown(TempFwApp) as INetFwAuthorizedApplication;
+    for i := 0 to High(Profiles) do
+    begin
+      try
+        SearchResult := FindApplication(Profiles[i], BinaryPath, FwApp);
 
-         if LowerCase(FwApp.ProcessImageFileName) = LowerCase(BinaryPath) then
-         begin
-           FwApp.Enabled := Enabled;
-           EnumerateNext := False;
-           Result := S_OK;
-         end;
+        if (SearchResult <> S_OK) and (i = 0) then
+          OleCheck(SearchResult);
 
-       end;
-
-    finally
-      FwMgrDisp := Unassigned;
+        if FwApp <> nil then
+        begin
+          FwApp.Enabled := Enabled;
+          Found := True;
+        end;
+      except
+        if i = 0 then
+          raise;
+      end;
     end;
+
+    if Found then
+      Result := S_OK
+    else
+      Result := S_FALSE;
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+      Result := ExceptionToHResult(E);
   end;
 end;
 
 function IsFirewallEnabled(var Enabled: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
   Result := S_OK;
+  Enabled := False;
 
   try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-     FwMgr := INetFwMgr(FwMgrDisp);
-
-     FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-     Enabled := FwProfile.FirewallEnabled
-    finally
-     FwMgrDisp := Unassigned;
-    end;
+    Enabled := GetCurrentProfile(CreateFwMgr).FirewallEnabled;
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+    begin
+      Enabled := False;
+      Result := ExceptionToHResult(E);
+    end;
   end;
 end;
 
 function EnableDisableFirewall(Enabled: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
-  Result := S_OK;
-
-  try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-     FwMgr := INetFwMgr(FwMgrDisp);
-
-     FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-     FwProfile.FirewallEnabled := Enabled;
-    finally
-     FwMgrDisp := Unassigned;
-    end;
-  except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
-  end;
+  Result := ChangeAllProfiles(SetFirewallEnabled, Enabled);
 end;
 
 function AllowDisallowExceptionsNotAllowed(NotAllowed: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
-  Result := S_OK;
-
-  try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-     FwMgr := INetFwMgr(FwMgrDisp);
-
-     FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-     FwProfile.ExceptionsNotAllowed := NotAllowed;
-    finally
-     FwMgrDisp := Unassigned;
-    end;
-  except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
-  end;
+  Result := ChangeAllProfiles(SetExceptionsNotAllowed, NotAllowed);
 end;
 
 function AreExceptionsNotAllowed(var NotAllowed: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
   Result := S_OK;
+  NotAllowed := False;
 
   try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-     FwMgr := INetFwMgr(FwMgrDisp);
-
-     FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-     NotAllowed := FwProfile.ExceptionsNotAllowed;
-    finally
-     FwMgrDisp := Unassigned;
-    end;
+    NotAllowed := GetCurrentProfile(CreateFwMgr).ExceptionsNotAllowed;
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+    begin
+      NotAllowed := False;
+      Result := ExceptionToHResult(E);
+    end;
   end;
 end;
 
 function EnableDisableNotifications(Enabled: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
-  Result := S_OK;
-
-  try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-     FwMgr := INetFwMgr(FwMgrDisp);
-
-     FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-     FwProfile.NotificationsDisabled := not Enabled;
-    finally
-     FwMgrDisp := Unassigned;
-    end;
-  except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
-  end;
+  Result := ChangeAllProfiles(SetNotificationsEnabled, Enabled);
 end;
 
 function AreNotificationsEnabled(var Enabled: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
   Result := S_OK;
+  Enabled := False;
 
   try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-     FwMgr := INetFwMgr(FwMgrDisp);
-
-     FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-     Enabled := not FwProfile.NotificationsDisabled;
-    finally
-     FwMgrDisp := Unassigned;
-    end;
+    Enabled := not GetCurrentProfile(CreateFwMgr).NotificationsDisabled;
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+    begin
+      Enabled := False;
+      Result := ExceptionToHResult(E);
+    end;
   end;
 end;
 
-function IsFirewallServiceRunning(var IsRunning: Boolean): Boolean;
+function IsFirewallServiceRunning(var IsRunning: Boolean): Integer;
 begin
   IsRunning := False;
 
   try
-    Result := False;
-
     if ServiceControl.ExistsService(FW_SERVICE_VISTA) = 0 then
-      Result := ServiceControl.ServiceIsRunning(FW_SERVICE_VISTA, IsRunning) = 0
+      Result := ServiceControl.ServiceIsRunning(FW_SERVICE_VISTA, IsRunning)
     else if ServiceControl.ExistsService(FW_SERVICE_XP_WIN2003) = 0 then
-      Result := ServiceControl.ServiceIsRunning(FW_SERVICE_XP_WIN2003, IsRunning) = 0;
+      Result := ServiceControl.ServiceIsRunning(FW_SERVICE_XP_WIN2003, IsRunning)
+    else
+      Result := ERROR_SERVICE_DOES_NOT_EXIST;
   except
-    Result := False;
+    on E: Exception do
+    begin
+      IsRunning := False;
+      Result := ExceptionToHResult(E);
+    end;
   end;
 end;
 
-function StartStopFirewallService(StartService: Boolean): Boolean;
+function ControlFirewallService(ServiceName: String; StartService: Boolean): Integer;
 begin
-  Result := False;
+  if StartService then
+  begin
+    Result := ServiceControl.StartService(ServiceName, '', FW_SERVICE_TIMEOUT_SECONDS);
 
+    if Result = ERROR_SERVICE_ALREADY_RUNNING then
+      Result := 0;
+  end
+  else
+  begin
+    Result := ServiceControl.StopService(ServiceName, False, FW_SERVICE_TIMEOUT_SECONDS);
+
+    if Result = ERROR_SERVICE_NOT_ACTIVE then
+      Result := 0;
+  end;
+end;
+
+function StartStopFirewallService(StartService: Boolean): Integer;
+begin
   try
     if ServiceControl.ExistsService(FW_SERVICE_VISTA) = 0 then
-    begin
-      if StartService then
-        Result := ServiceControl.StartService(FW_SERVICE_VISTA, '', DEFAULT_SERVICE_TIMEOUT) = 0
-      else
-        Result := ServiceControl.StopService(FW_SERVICE_VISTA, False, DEFAULT_SERVICE_TIMEOUT) = 0
-    end
+      Result := ControlFirewallService(FW_SERVICE_VISTA, StartService)
     else if ServiceControl.ExistsService(FW_SERVICE_XP_WIN2003) = 0 then
-    begin
-      if StartService then
-        Result := ServiceControl.StartService(FW_SERVICE_XP_WIN2003, '', DEFAULT_SERVICE_TIMEOUT) = 0
-      else
-        Result := ServiceControl.StopService(FW_SERVICE_XP_WIN2003, False, DEFAULT_SERVICE_TIMEOUT) = 0
-    end;
-
+      Result := ControlFirewallService(FW_SERVICE_XP_WIN2003, StartService)
+    else
+      Result := ERROR_SERVICE_DOES_NOT_EXIST;
   except
-    Result := False;
+    on E: Exception do
+      Result := ExceptionToHResult(E);
   end;
-
 end;
 
 function RestoreDefaults: HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
 begin
   Result := S_OK;
 
   try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
-      FwMgr.RestoreDefaults;
-    finally
-     FwMgrDisp := Unassigned;
-    end;
+    CreateFwMgr.RestoreDefaults;
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+      Result := ExceptionToHResult(E);
   end;
 end;
 
 function AllowDisallowIcmpOutboundDestinationUnreachable(Allow: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
-  Result := S_OK;
-
-  try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
-
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwProfile.IcmpSettings.AllowOutboundDestinationUnreachable := Allow;
-    finally
-      FwMgrDisp := Unassigned;
-    end;
-  except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
-  end;
+  Result := ChangeAllProfiles(SetIcmpOutboundDestinationUnreachable, Allow);
 end;
 
 function AllowDisallowIcmpRedirect(Allow: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
-  Result := S_OK;
-
-  try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
-
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwProfile.IcmpSettings.AllowRedirect := Allow;
-    finally
-      FwMgrDisp := Unassigned;
-    end;
-  except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
-  end;
+  Result := ChangeAllProfiles(SetIcmpRedirect, Allow);
 end;
 
 function AllowDisallowIcmpInboundEchoRequest(Allow: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
-  Result := S_OK;
-
-  try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
-
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwProfile.IcmpSettings.AllowInboundEchoRequest := Allow;
-    finally
-      FwMgrDisp := Unassigned;
-    end;
-  except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
-  end;
+  Result := ChangeAllProfiles(SetIcmpInboundEchoRequest, Allow);
 end;
 
 function AllowDisallowIcmpOutboundTimeExceeded(Allow: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
-  Result := S_OK;
-
-  try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
-
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwProfile.IcmpSettings.AllowOutboundTimeExceeded := Allow;
-    finally
-      FwMgrDisp := Unassigned;
-    end;
-  except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
-  end;
+  Result := ChangeAllProfiles(SetIcmpOutboundTimeExceeded, Allow);
 end;
 
 function AllowDisallowIcmpOutboundParameterProblem(Allow: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
-  Result := S_OK;
-
-  try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
-
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwProfile.IcmpSettings.AllowOutboundParameterProblem := Allow;
-    finally
-      FwMgrDisp := Unassigned;
-    end;
-  except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
-  end;
+  Result := ChangeAllProfiles(SetIcmpOutboundParameterProblem, Allow);
 end;
 
 function AllowDisallowIcmpOutboundSourceQuench(Allow: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
-  Result := S_OK;
-
-  try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
-
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwProfile.IcmpSettings.AllowOutboundSourceQuench := Allow;
-    finally
-      FwMgrDisp := Unassigned;
-    end;
-  except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
-  end;
+  Result := ChangeAllProfiles(SetIcmpOutboundSourceQuench, Allow);
 end;
 
 function AllowDisallowIcmpInboundRouterRequest(Allow: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
-  Result := S_OK;
-
-  try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
-
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwProfile.IcmpSettings.AllowInboundRouterRequest := Allow;
-    finally
-      FwMgrDisp := Unassigned;
-    end;
-  except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
-  end;
+  Result := ChangeAllProfiles(SetIcmpInboundRouterRequest, Allow);
 end;
 
 function AllowDisallowIcmpInboundTimestampRequest(Allow: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
-  Result := S_OK;
-
-  try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
-
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwProfile.IcmpSettings.AllowInboundTimestampRequest := Allow;
-    finally
-      FwMgrDisp := Unassigned;
-    end;
-  except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
-  end;
+  Result := ChangeAllProfiles(SetIcmpInboundTimestampRequest, Allow);
 end;
 
 function AllowDisallowIcmpInboundMaskRequest(Allow: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
-  Result := S_OK;
-
-  try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
-
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwProfile.IcmpSettings.AllowInboundMaskRequest := Allow;
-    finally
-      FwMgrDisp := Unassigned;
-    end;
-  except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
-  end;
+  Result := ChangeAllProfiles(SetIcmpInboundMaskRequest, Allow);
 end;
 
 function AllowDisallowIcmpOutboundPacketTooBig(Allow: Boolean): HRESULT;
-var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
-  FwProfile: INetFwProfile;
 begin
-  Result := S_OK;
-
-  try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
-
-      FwProfile := FwMgr.LocalPolicy.CurrentProfile;
-      FwProfile.IcmpSettings.AllowOutboundPacketTooBig := Allow;
-    finally
-      FwMgrDisp := Unassigned;
-    end;
-  except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
-  end;
+  Result := ChangeAllProfiles(SetIcmpOutboundPacketTooBig, Allow);
 end;
 
 function IsIcmpTypeAllowed(IpVersion: NET_FW_IP_VERSION; LocalAddress: String;
   IcmpType: NET_FW_ICMP_TYPE; var Allowed: Boolean; var Restricted: Boolean): HRESULT;
 var
-  FwMgrDisp: IDispatch;
-  FwMgr: INetFwMgr;
   TempAllowed: OleVariant;
-  Temprestricted: OleVariant;
+  TempRestricted: OleVariant;
 begin
   Result := S_OK;
+  Allowed := False;
+  Restricted := False;
 
   try
-    FwMgrDisp := CreateOleObject(FW_MGR_CLASS_NAME);
-    try
-      FwMgr := INetFwMgr(FwMgrDisp);
-      FwMgr.IsIcmpTypeAllowed(TOleEnum(IpVersion), LocalAddress, Byte(IcmpType), TempAllowed, TempRestricted);
+    CreateFwMgr.IsIcmpTypeAllowed(TOleEnum(IpVersion), LocalAddress, Byte(IcmpType), TempAllowed, TempRestricted);
 
-      Allowed := Boolean(TempAllowed);
-      Restricted := Boolean(TempRestricted);
-    finally
-      FwMgrDisp := Unassigned;
-    end;
+    Allowed := VariantToBoolean(TempAllowed);
+    Restricted := VariantToBoolean(TempRestricted);
   except
-    on E:EOleSysError do
-      Result := E.ErrorCode;
+    on E: Exception do
+    begin
+      Allowed := False;
+      Restricted := False;
+      Result := ExceptionToHResult(E);
+    end;
   end;
 end;
 

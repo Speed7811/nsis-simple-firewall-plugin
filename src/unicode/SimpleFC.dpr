@@ -8,13 +8,28 @@ uses
   ServiceControl in 'ServiceControl.pas',
   NetFwTypeLib_TLB in 'NetFwTypeLib_TLB.pas';
 
-function ResultToStr(Value: Boolean): String;
-begin
-  if Value then
-    result := '0'
-  else
-    result := '1';
-end;
+const
+  PLUGIN_EXCEPTION_ERROR = 1359;
+  ENTRY_NOT_FOUND_ERROR = 1168;
+  WIN32_HRESULT_FACILITY_MASK = $FFFF0000;
+  WIN32_HRESULT_FACILITY = $80070000;
+  WIN32_HRESULT_CODE_MASK = $0000FFFF;
+  MIN_PORT = 1;
+  MAX_PORT = 65535;
+  MIN_PROTOCOL = 0;
+  MAX_PROTOCOL = 256;
+  MIN_SCOPE = 0;
+  MAX_SCOPE = 3;
+  MIN_IP_VERSION = 0;
+  MAX_IP_VERSION = 3;
+  MIN_DIRECTION = 1;
+  MAX_DIRECTION = 2;
+  MIN_ACTION = 0;
+  MAX_ACTION = 1;
+  MIN_PROFILE = 1;
+  MAX_PROFILE = $7FFFFFFF;
+  MIN_ICMP_TYPE = 0;
+  MAX_ICMP_TYPE = 255;
 
 function BoolToStr(Value: Boolean): String;
 begin
@@ -24,60 +39,137 @@ begin
     result := '0';
 end;
 
-function StrToBool(Value: String): Boolean;
+function HResultToErrorCode(Value: HRESULT): Integer;
 begin
-  if Value = '1' then
-    result := True
+  if Value = S_OK then
+    Result := 0
+  else if Value = S_FALSE then
+    Result := ENTRY_NOT_FOUND_ERROR
+  else if (Cardinal(Value) and WIN32_HRESULT_FACILITY_MASK) = WIN32_HRESULT_FACILITY then
+    Result := Cardinal(Value) and WIN32_HRESULT_CODE_MASK
   else
-    result := False;
+    Result := Value;
+end;
+
+function ExceptionErrorCode: Integer;
+begin
+  if ExceptObject is EOSError then
+    Result := EOSError(ExceptObject).ErrorCode
+  else if ExceptObject is EOutOfMemory then
+    Result := ERROR_NOT_ENOUGH_MEMORY
+  else
+    Result := PLUGIN_EXCEPTION_ERROR;
+end;
+
+function ParseBool(const Value: String; var Flag: Boolean): Boolean;
+begin
+  Result := (Value = '0') or (Value = '1');
+  Flag := Value = '1';
+end;
+
+function ParseInt64(const Value: String; var Number: Int64): Boolean;
+var
+  Code: Integer;
+begin
+  Number := 0;
+  Result := (Value <> '') and (Value = Trim(Value));
+
+  if Result then
+  begin
+    Val(Value, Number, Code);
+    Result := Code = 0;
+
+    if not Result then
+      Number := 0;
+  end;
+end;
+
+function ParseRange(const Value: String; MinValue: Integer; MaxValue: Integer; var Number: Integer): Boolean;
+var
+  Number64: Int64;
+begin
+  Result := ParseInt64(Value, Number64) and (Number64 >= MinValue) and (Number64 <= MaxValue);
+
+  if Result then
+    Number := Number64
+  else
+    Number := 0;
 end;
 
 procedure AddPort(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
-  Port: Integer;
+  PortValue: String;
   Name: String;
-  Protocol: NET_FW_IP_PROTOCOL;
-  Scope: NET_FW_SCOPE;
-  Enabled: Boolean;
-  IpVersion: NET_FW_IP_VERSION;
+  ProtocolValue: String;
+  ScopeValue: String;
+  IpVersionValue: String;
   RemoteAddresses: String;
-  FirewallResult: String;
+  EnabledValue: String;
+  Port: Integer;
+  Protocol: Integer;
+  Scope: Integer;
+  IpVersion: Integer;
+  Enabled: Boolean;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  Port := StrToInt(PopString);
+  PortValue := PopString;
   Name := PopString;
-  Protocol := NET_FW_IP_PROTOCOL(StrToInt(PopString));
-  Scope := NET_FW_SCOPE(StrToInt(PopString));
-  IpVersion := NET_FW_IP_VERSION(StrToInt(PopString));
+  ProtocolValue := PopString;
+  ScopeValue := PopString;
+  IpVersionValue := PopString;
   RemoteAddresses := PopString;
-  Enabled := StrToBool(PopString);
+  EnabledValue := PopString;
 
-  FirewallResult := ResultToStr(FirewallControl.AddPort(Port,
-                                                        Name,
-                                                        Protocol,
-                                                        Scope,
-                                                        IpVersion,
-                                                        RemoteAddresses,
-                                                        Enabled) = 0);
-  PushString(FirewallResult);
+  try
+    if ParseRange(PortValue, MIN_PORT, MAX_PORT, Port) and
+       ParseRange(ProtocolValue, MIN_PROTOCOL, MAX_PROTOCOL, Protocol) and
+       ParseRange(ScopeValue, MIN_SCOPE, MAX_SCOPE, Scope) and
+       ParseRange(IpVersionValue, MIN_IP_VERSION, MAX_IP_VERSION, IpVersion) and
+       ParseBool(EnabledValue, Enabled) then
+      FirewallResult := HResultToErrorCode(FirewallControl.AddPort(Port,
+                                                                   Name,
+                                                                   NET_FW_IP_PROTOCOL(Protocol),
+                                                                   NET_FW_SCOPE(Scope),
+                                                                   NET_FW_IP_VERSION(IpVersion),
+                                                                   RemoteAddresses,
+                                                                   Enabled))
+    else
+      FirewallResult := ERROR_INVALID_PARAMETER;
+  except
+    FirewallResult := ExceptionErrorCode;
+  end;
+
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure RemovePort(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
+  PortValue: String;
+  ProtocolValue: String;
   Port: Integer;
-  Protocol: NET_FW_IP_PROTOCOL;
-  FirewallResult: String;
+  Protocol: Integer;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  Port := StrToInt(PopString);
-  Protocol := NET_FW_IP_PROTOCOL(StrToInt(PopString));
+  PortValue := PopString;
+  ProtocolValue := PopString;
 
-  FirewallResult := ResultToStr(FirewallControl.RemovePort(Port, Protocol) = 0);
-  PushString(FirewallResult);
+  try
+    if ParseRange(PortValue, MIN_PORT, MAX_PORT, Port) and
+       ParseRange(ProtocolValue, MIN_PROTOCOL, MAX_PROTOCOL, Protocol) then
+      FirewallResult := HResultToErrorCode(FirewallControl.RemovePort(Port, NET_FW_IP_PROTOCOL(Protocol)))
+    else
+      FirewallResult := ERROR_INVALID_PARAMETER;
+  except
+    FirewallResult := ExceptionErrorCode;
+  end;
+
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure AddApplication(const hwndParent: HWND; const string_size: integer;
@@ -85,60 +177,91 @@ procedure AddApplication(const hwndParent: HWND; const string_size: integer;
 var
   Name: String;
   BinaryPath: String;
-  IpVersion: NET_FW_IP_VERSION;
-  Scope: NET_FW_SCOPE;
-  RemoteAdresses: String;
+  ScopeValue: String;
+  IpVersionValue: String;
+  RemoteAddresses: String;
+  EnabledValue: String;
+  Scope: Integer;
+  IpVersion: Integer;
   Enabled: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
   Name := PopString;
   BinaryPath := PopString;
-  Scope := NET_FW_SCOPE(StrToInt(PopString));
-  IpVersion := NET_FW_IP_VERSION(StrToInt(PopString));
-  RemoteAdresses := PopString;
-  Enabled := StrToBool(PopString);
+  ScopeValue := PopString;
+  IpVersionValue := PopString;
+  RemoteAddresses := PopString;
+  EnabledValue := PopString;
 
-  FirewallResult := ResultToStr(FirewallControl.AddApplication(Name,
-                                                               BinaryPath,
-                                                               Scope,
-                                                               IpVersion,
-                                                               RemoteAdresses,
-                                                               Enabled) = 0);
-  PushString(FirewallResult);
+  try
+    if ParseRange(ScopeValue, MIN_SCOPE, MAX_SCOPE, Scope) and
+       ParseRange(IpVersionValue, MIN_IP_VERSION, MAX_IP_VERSION, IpVersion) and
+       ParseBool(EnabledValue, Enabled) then
+      FirewallResult := HResultToErrorCode(FirewallControl.AddApplication(Name,
+                                                                          BinaryPath,
+                                                                          NET_FW_SCOPE(Scope),
+                                                                          NET_FW_IP_VERSION(IpVersion),
+                                                                          RemoteAddresses,
+                                                                          Enabled))
+    else
+      FirewallResult := ERROR_INVALID_PARAMETER;
+  except
+    FirewallResult := ExceptionErrorCode;
+  end;
+
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure RemoveApplication(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
   BinaryPath: String;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
   BinaryPath := PopString;
 
-  FirewallResult := ResultToStr(FirewallControl.RemoveApplication(BinaryPath) = 0);
-  PushString(FirewallResult);
+  try
+    FirewallResult := HResultToErrorCode(FirewallControl.RemoveApplication(BinaryPath));
+  except
+    FirewallResult := ExceptionErrorCode;
+  end;
+
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure IsPortAdded(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
+  PortValue: String;
+  ProtocolValue: String;
   Port: Integer;
-  Protocol: NET_FW_IP_PROTOCOL;
+  Protocol: Integer;
   Added: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  Port := StrToInt(PopString);
-  Protocol := NET_FW_IP_PROTOCOL(StrToInt(PopString));
+  PortValue := PopString;
+  ProtocolValue := PopString;
+  Added := False;
 
-  FirewallResult := ResultToStr(FirewallControl.IsPortAdded(Port, Protocol, Added) = 0);
+  try
+    if ParseRange(PortValue, MIN_PORT, MAX_PORT, Port) and
+       ParseRange(ProtocolValue, MIN_PROTOCOL, MAX_PROTOCOL, Protocol) then
+      FirewallResult := HResultToErrorCode(FirewallControl.IsPortAdded(Port, NET_FW_IP_PROTOCOL(Protocol), Added))
+    else
+      FirewallResult := ERROR_INVALID_PARAMETER;
+  except
+    Added := False;
+    FirewallResult := ExceptionErrorCode;
+  end;
+
   PushString(BoolToStr(Added));
-  PushString(FirewallResult);
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure IsApplicationAdded(const hwndParent: HWND; const string_size: integer;
@@ -146,33 +269,53 @@ procedure IsApplicationAdded(const hwndParent: HWND; const string_size: integer;
 var
   BinaryPath: String;
   Added: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
   BinaryPath := PopString;
+  Added := False;
 
-  FirewallResult := ResultToStr(FirewallControl.IsApplicationAdded(BinaryPath, Added) = 0);
+  try
+    FirewallResult := HResultToErrorCode(FirewallControl.IsApplicationAdded(BinaryPath, Added));
+  except
+    Added := False;
+    FirewallResult := ExceptionErrorCode;
+  end;
+
   PushString(BoolToStr(Added));
-  PushString(FirewallResult);
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure IsPortEnabled(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
+  PortValue: String;
+  ProtocolValue: String;
   Port: Integer;
-  Protocol: NET_FW_IP_PROTOCOL;
+  Protocol: Integer;
   Enabled: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  Port := StrToInt(PopString);
-  Protocol := NET_FW_IP_PROTOCOL(StrToInt(PopString));
+  PortValue := PopString;
+  ProtocolValue := PopString;
+  Enabled := False;
 
-  FirewallResult := ResultToStr(FirewallControl.IsPortEnabled(Port, Protocol, Enabled) = 0);
+  try
+    if ParseRange(PortValue, MIN_PORT, MAX_PORT, Port) and
+       ParseRange(ProtocolValue, MIN_PROTOCOL, MAX_PROTOCOL, Protocol) then
+      FirewallResult := HResultToErrorCode(FirewallControl.IsPortEnabled(Port, NET_FW_IP_PROTOCOL(Protocol), Enabled))
+    else
+      FirewallResult := ERROR_INVALID_PARAMETER;
+  except
+    Enabled := False;
+    FirewallResult := ExceptionErrorCode;
+  end;
+
   PushString(BoolToStr(Enabled));
-  PushString(FirewallResult);
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure IsApplicationEnabled(const hwndParent: HWND; const string_size: integer;
@@ -180,335 +323,397 @@ procedure IsApplicationEnabled(const hwndParent: HWND; const string_size: intege
 var
   BinaryPath: String;
   Enabled: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
   BinaryPath := PopString;
+  Enabled := False;
 
-  FirewallResult := ResultToStr(FirewallControl.IsApplicationEnabled(BinaryPath, Enabled) = 0);
+  try
+    FirewallResult := HResultToErrorCode(FirewallControl.IsApplicationEnabled(BinaryPath, Enabled));
+  except
+    Enabled := False;
+    FirewallResult := ExceptionErrorCode;
+  end;
+
   PushString(BoolToStr(Enabled));
-  PushString(FirewallResult);
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure EnableDisablePort(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
+  PortValue: String;
+  ProtocolValue: String;
+  EnabledValue: String;
   Port: Integer;
-  Protocol: NET_FW_IP_PROTOCOL;
+  Protocol: Integer;
   Enabled: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  Port := StrToInt(PopString);
-  Protocol := NET_FW_IP_PROTOCOL(StrToInt(PopString));
-  Enabled := StrToBool(PopString);
+  PortValue := PopString;
+  ProtocolValue := PopString;
+  EnabledValue := PopString;
 
-  FirewallResult := ResultToStr(FirewallControl.EnableDisablePort(Port, Protocol, Enabled) = 0);
-  PushString(FirewallResult);
+  try
+    if ParseRange(PortValue, MIN_PORT, MAX_PORT, Port) and
+       ParseRange(ProtocolValue, MIN_PROTOCOL, MAX_PROTOCOL, Protocol) and
+       ParseBool(EnabledValue, Enabled) then
+      FirewallResult := HResultToErrorCode(FirewallControl.EnableDisablePort(Port, NET_FW_IP_PROTOCOL(Protocol), Enabled))
+    else
+      FirewallResult := ERROR_INVALID_PARAMETER;
+  except
+    FirewallResult := ExceptionErrorCode;
+  end;
+
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure EnableDisableApplication(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
   BinaryPath: String;
+  EnabledValue: String;
   Enabled: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
   BinaryPath := PopString;
-  Enabled := StrToBool(PopString);
+  EnabledValue := PopString;
 
-  FirewallResult := ResultToStr(FirewallControl.EnableDisableApplication(BinaryPath, Enabled) = 0);
-  PushString(FirewallResult);
+  try
+    if ParseBool(EnabledValue, Enabled) then
+      FirewallResult := HResultToErrorCode(FirewallControl.EnableDisableApplication(BinaryPath, Enabled))
+    else
+      FirewallResult := ERROR_INVALID_PARAMETER;
+  except
+    FirewallResult := ExceptionErrorCode;
+  end;
+
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure IsFirewallEnabled(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
   Enabled: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  FirewallResult := ResultToStr(FirewallControl.IsFirewallEnabled(Enabled) = 0);
+  Enabled := False;
+
+  try
+    FirewallResult := HResultToErrorCode(FirewallControl.IsFirewallEnabled(Enabled));
+  except
+    Enabled := False;
+    FirewallResult := ExceptionErrorCode;
+  end;
+
   PushString(BoolToStr(Enabled));
-  PushString(FirewallResult);
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure EnableDisableFirewall(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
+  EnabledValue: String;
   Enabled: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  Enabled := StrToBool(PopString);
+  EnabledValue := PopString;
 
-  FirewallResult := ResultToStr(FirewallControl.EnableDisableFirewall(Enabled) = 0);
-  PushString(FirewallResult);
+  try
+    if ParseBool(EnabledValue, Enabled) then
+      FirewallResult := HResultToErrorCode(FirewallControl.EnableDisableFirewall(Enabled))
+    else
+      FirewallResult := ERROR_INVALID_PARAMETER;
+  except
+    FirewallResult := ExceptionErrorCode;
+  end;
+
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure AllowDisallowExceptionsNotAllowed(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
+  NotAllowedValue: String;
   NotAllowed: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  NotAllowed := StrToBool(PopString);
+  NotAllowedValue := PopString;
 
-  FirewallResult := ResultToStr(FirewallControl.AllowDisallowExceptionsNotAllowed(NotAllowed) = 0);
-  PushString(FirewallResult);
+  try
+    if ParseBool(NotAllowedValue, NotAllowed) then
+      FirewallResult := HResultToErrorCode(FirewallControl.AllowDisallowExceptionsNotAllowed(NotAllowed))
+    else
+      FirewallResult := ERROR_INVALID_PARAMETER;
+  except
+    FirewallResult := ExceptionErrorCode;
+  end;
+
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure AreExceptionsNotAllowed(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
   NotAllowed: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  FirewallResult := ResultToStr(FirewallControl.AreExceptionsNotAllowed(NotAllowed) = 0);
+  NotAllowed := False;
+
+  try
+    FirewallResult := HResultToErrorCode(FirewallControl.AreExceptionsNotAllowed(NotAllowed));
+  except
+    NotAllowed := False;
+    FirewallResult := ExceptionErrorCode;
+  end;
+
   PushString(BoolToStr(NotAllowed));
-  PushString(FirewallResult);
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure EnableDisableNotifications(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
+  EnabledValue: String;
   Enabled: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  Enabled := StrToBool(PopString);
+  EnabledValue := PopString;
 
-  FirewallResult := ResultToStr(FirewallControl.EnableDisableNotifications(Enabled) = 0);
-  PushString(BoolToStr(Enabled));
-  PushString(FirewallResult);
+  try
+    if ParseBool(EnabledValue, Enabled) then
+      FirewallResult := HResultToErrorCode(FirewallControl.EnableDisableNotifications(Enabled))
+    else
+      FirewallResult := ERROR_INVALID_PARAMETER;
+  except
+    FirewallResult := ExceptionErrorCode;
+  end;
+
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure AreNotificationsEnabled(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
   Enabled: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  FirewallResult := ResultToStr(FirewallControl.AreNotificationsEnabled(Enabled) = 0);
+  Enabled := False;
+
+  try
+    FirewallResult := HResultToErrorCode(FirewallControl.AreNotificationsEnabled(Enabled));
+  except
+    Enabled := False;
+    FirewallResult := ExceptionErrorCode;
+  end;
+
   PushString(BoolToStr(Enabled));
-  PushString(FirewallResult);
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure StartStopFirewallService(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
-  Enabled: Boolean;
-  FirewallResult: String;
+  StartValue: String;
+  Start: Boolean;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  Enabled := StrToBool(PopString);
+  StartValue := PopString;
 
-  FirewallResult := ResultToStr(FirewallControl.StartStopFirewallService(Enabled));
-  PushString(FirewallResult);
+  try
+    if ParseBool(StartValue, Start) then
+      FirewallResult := FirewallControl.StartStopFirewallService(Start)
+    else
+      FirewallResult := ERROR_INVALID_PARAMETER;
+  except
+    FirewallResult := ExceptionErrorCode;
+  end;
+
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure IsFirewallServiceRunning(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
   IsRunning: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  FirewallResult := ResultToStr(FirewallControl.IsFirewallServiceRunning(IsRunning));
+  IsRunning := False;
+
+  try
+    FirewallResult := FirewallControl.IsFirewallServiceRunning(IsRunning);
+  except
+    IsRunning := False;
+    FirewallResult := ExceptionErrorCode;
+  end;
+
   PushString(BoolToStr(IsRunning));
-  PushString(FirewallResult);
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure RestoreDefaults(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  FirewallResult := ResultToStr(FirewallControl.RestoreDefaults = 0);
-  PushString(FirewallResult);
+  try
+    FirewallResult := HResultToErrorCode(FirewallControl.RestoreDefaults);
+  except
+    FirewallResult := ExceptionErrorCode;
+  end;
+
+  PushString(IntToStr(FirewallResult));
+end;
+
+type
+  TIcmpSetting = function(Allow: Boolean): HRESULT;
+
+procedure ChangeIcmpSetting(const hwndParent: HWND; const string_size: integer;
+  const variables: PChar; const stacktop: pointer; Setting: TIcmpSetting);
+var
+  AllowValue: String;
+  Allow: Boolean;
+  FirewallResult: Integer;
+begin
+  Init(hwndParent, string_size, variables, stacktop);
+
+  AllowValue := PopString;
+
+  try
+    if ParseBool(AllowValue, Allow) then
+      FirewallResult := HResultToErrorCode(Setting(Allow))
+    else
+      FirewallResult := ERROR_INVALID_PARAMETER;
+  except
+    FirewallResult := ExceptionErrorCode;
+  end;
+
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure AllowDisallowIcmpOutboundDestinationUnreachable(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
-var
-  Allow: Boolean;
-  FirewallResult: String;
 begin
-  Init(hwndParent, string_size, variables, stacktop);
-
-  Allow := StrToBool(PopString);
-
-  FirewallResult := ResultToStr(FirewallControl.AllowDisallowIcmpOutboundDestinationUnreachable(Allow) = 0);
-  PushString(FirewallResult);
+  ChangeIcmpSetting(hwndParent, string_size, variables, stacktop, FirewallControl.AllowDisallowIcmpOutboundDestinationUnreachable);
 end;
 
 procedure AllowDisallowIcmpRedirect(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
-var
-  Allow: Boolean;
-  FirewallResult: String;
 begin
-  Init(hwndParent, string_size, variables, stacktop);
-
-  Allow := StrToBool(PopString);
-
-  FirewallResult := ResultToStr(FirewallControl.AllowDisallowIcmpRedirect(Allow) = 0);
-  PushString(FirewallResult);
+  ChangeIcmpSetting(hwndParent, string_size, variables, stacktop, FirewallControl.AllowDisallowIcmpRedirect);
 end;
 
 procedure AllowDisallowIcmpInboundEchoRequest(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
-var
-  Allow: Boolean;
-  FirewallResult: String;
 begin
-  Init(hwndParent, string_size, variables, stacktop);
-
-  Allow := StrToBool(PopString);
-
-  FirewallResult := ResultToStr(FirewallControl.AllowDisallowIcmpInboundEchoRequest(Allow) = 0);
-  PushString(FirewallResult);
+  ChangeIcmpSetting(hwndParent, string_size, variables, stacktop, FirewallControl.AllowDisallowIcmpInboundEchoRequest);
 end;
 
 procedure AllowDisallowIcmpOutboundTimeExceeded(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
-var
-  Allow: Boolean;
-  FirewallResult: String;
 begin
-  Init(hwndParent, string_size, variables, stacktop);
-
-  Allow := StrToBool(PopString);
-
-  FirewallResult := ResultToStr(FirewallControl.AllowDisallowIcmpOutboundTimeExceeded(Allow) = 0);
-  PushString(FirewallResult);
+  ChangeIcmpSetting(hwndParent, string_size, variables, stacktop, FirewallControl.AllowDisallowIcmpOutboundTimeExceeded);
 end;
 
 procedure AllowDisallowIcmpOutboundParameterProblem(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
-var
-  Allow: Boolean;
-  FirewallResult: String;
 begin
-  Init(hwndParent, string_size, variables, stacktop);
-
-  Allow := StrToBool(PopString);
-
-  FirewallResult := ResultToStr(FirewallControl.AllowDisallowIcmpOutboundParameterProblem(Allow) = 0);
-  PushString(FirewallResult);
+  ChangeIcmpSetting(hwndParent, string_size, variables, stacktop, FirewallControl.AllowDisallowIcmpOutboundParameterProblem);
 end;
 
 procedure AllowDisallowIcmpOutboundSourceQuench(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
-var
-  Allow: Boolean;
-  FirewallResult: String;
 begin
-  Init(hwndParent, string_size, variables, stacktop);
-
-  Allow := StrToBool(PopString);
-
-  FirewallResult := ResultToStr(FirewallControl.AllowDisallowIcmpOutboundSourceQuench(Allow) = 0);
-  PushString(FirewallResult);
+  ChangeIcmpSetting(hwndParent, string_size, variables, stacktop, FirewallControl.AllowDisallowIcmpOutboundSourceQuench);
 end;
 
 procedure AllowDisallowIcmpInboundRouterRequest(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
-var
-  Allow: Boolean;
-  FirewallResult: String;
 begin
-  Init(hwndParent, string_size, variables, stacktop);
-
-  Allow := StrToBool(PopString);
-
-  FirewallResult := ResultToStr(FirewallControl.AllowDisallowIcmpInboundRouterRequest(Allow) = 0);
-  PushString(FirewallResult);
+  ChangeIcmpSetting(hwndParent, string_size, variables, stacktop, FirewallControl.AllowDisallowIcmpInboundRouterRequest);
 end;
 
 procedure AllowDisallowIcmpInboundTimestampRequest(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
-var
-  Allow: Boolean;
-  FirewallResult: String;
 begin
-  Init(hwndParent, string_size, variables, stacktop);
-
-  Allow := StrToBool(PopString);
-
-  FirewallResult := ResultToStr(FirewallControl.AllowDisallowIcmpInboundTimestampRequest(Allow) = 0);
-  PushString(FirewallResult);
+  ChangeIcmpSetting(hwndParent, string_size, variables, stacktop, FirewallControl.AllowDisallowIcmpInboundTimestampRequest);
 end;
 
 procedure AllowDisallowIcmpInboundMaskRequest(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
-var
-  Allow: Boolean;
-  FirewallResult: String;
 begin
-  Init(hwndParent, string_size, variables, stacktop);
-
-  Allow := StrToBool(PopString);
-
-  FirewallResult := ResultToStr(FirewallControl.AllowDisallowIcmpInboundMaskRequest(Allow) = 0);
-  PushString(FirewallResult);
+  ChangeIcmpSetting(hwndParent, string_size, variables, stacktop, FirewallControl.AllowDisallowIcmpInboundMaskRequest);
 end;
 
 procedure AllowDisallowIcmpOutboundPacketTooBig(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
-var
-  Allow: Boolean;
-  FirewallResult: String;
 begin
-  Init(hwndParent, string_size, variables, stacktop);
-
-  Allow := StrToBool(PopString);
-
-  FirewallResult := ResultToStr(FirewallControl.AllowDisallowIcmpOutboundPacketTooBig(Allow) = 0);
-  PushString(FirewallResult);
+  ChangeIcmpSetting(hwndParent, string_size, variables, stacktop, FirewallControl.AllowDisallowIcmpOutboundPacketTooBig);
 end;
 
 procedure IsIcmpTypeAllowed(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
-  IpVersion: NET_FW_IP_VERSION;
+  IpVersionValue: String;
   LocalAddress: String;
-  IcmpType: NET_FW_ICMP_TYPE;
+  IcmpTypeValue: String;
+  IpVersion: Integer;
+  IcmpType: Integer;
   Allowed: Boolean;
   Restricted: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
-  IpVersion := NET_FW_IP_VERSION(StrToInt(PopString));
+  IpVersionValue := PopString;
   LocalAddress := PopString;
-  IcmpType := NET_FW_ICMP_TYPE(StrToInt(PopString));
+  IcmpTypeValue := PopString;
+  Allowed := False;
+  Restricted := False;
 
-  FirewallResult := ResultToStr(FirewallControl.IsIcmpTypeAllowed(IpVersion,
-                                                                  LocalAddress,
-                                                                  IcmpType,
-                                                                  Allowed,
-                                                                  Restricted) = 0);
+  try
+    if ParseRange(IpVersionValue, MIN_IP_VERSION, MAX_IP_VERSION, IpVersion) and
+       ParseRange(IcmpTypeValue, MIN_ICMP_TYPE, MAX_ICMP_TYPE, IcmpType) then
+      FirewallResult := HResultToErrorCode(FirewallControl.IsIcmpTypeAllowed(NET_FW_IP_VERSION(IpVersion),
+                                                                             LocalAddress,
+                                                                             NET_FW_ICMP_TYPE(IcmpType),
+                                                                             Allowed,
+                                                                             Restricted))
+    else
+      FirewallResult := ERROR_INVALID_PARAMETER;
+  except
+    Allowed := False;
+    Restricted := False;
+    FirewallResult := ExceptionErrorCode;
+  end;
+
   PushString(BoolToStr(Allowed));
   PushString(BoolToStr(Restricted));
-  PushString(FirewallResult);
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure AdvAddRule(const hwndParent: HWND; const string_size: integer;
@@ -516,30 +721,35 @@ procedure AdvAddRule(const hwndParent: HWND; const string_size: integer;
 var
   Name: String;
   Description: String;
-  Protocol: NET_FW_IP_PROTOCOL;
-  IcmpTypesAndCodes: String;
+  ProtocolValue: String;
+  DirectionValue: String;
+  EnabledValue: String;
+  ProfileValue: String;
+  ActionValue: String;
   ApplicationName: String;
   ServiceName: String;
-  Direction: NET_FW_RULE_DIRECTION;
-  Enabled: Boolean;
+  IcmpTypesAndCodes: String;
   Group: String;
-  Profile: NET_FW_PROFILE_TYPE2;
-  Action: NET_FW_ACTION;
   LocalPorts: String;
   RemotePorts: String;
   LocalAddress: String;
   RemoteAddress: String;
-  FirewallResult: String;
+  Protocol: Integer;
+  Direction: Integer;
+  Enabled: Boolean;
+  Profile: Integer;
+  Action: Integer;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
   Name := PopString;
   Description := PopString;
-  Protocol := NET_FW_IP_PROTOCOL(StrToInt(PopString));
-  Direction := NET_FW_RULE_DIRECTION(StrToInt(PopString));
-  Enabled := StrToBool(PopString);
-  Profile := NET_FW_PROFILE_TYPE2(StrToInt(PopString));
-  Action := NET_FW_ACTION(StrToInt(PopString));
+  ProtocolValue := PopString;
+  DirectionValue := PopString;
+  EnabledValue := PopString;
+  ProfileValue := PopString;
+  ActionValue := PopString;
   ApplicationName := PopString;
   ServiceName := PopString;
   IcmpTypesAndCodes := PopString;
@@ -549,36 +759,53 @@ begin
   LocalAddress := PopString;
   RemoteAddress := PopString;
 
-  FirewallResult := ResultToStr(FirewallControl.AdvAddRule(Name,
-                                                           Description,
-                                                           Protocol,
-                                                           Direction,
-                                                           Enabled,
-                                                           Profile,
-                                                           Action,
-                                                           ApplicationName,
-                                                           ServiceName,
-                                                           IcmpTypesAndCodes,
-                                                           Group,
-                                                           LocalPorts,
-                                                           RemotePorts,
-                                                           LocalAddress,
-                                                           RemoteAddress) = 0);
-  PushString(FirewallResult);
+  try
+    if ParseRange(ProtocolValue, MIN_PROTOCOL, MAX_PROTOCOL, Protocol) and
+       ParseRange(DirectionValue, MIN_DIRECTION, MAX_DIRECTION, Direction) and
+       ParseBool(EnabledValue, Enabled) and
+       ParseRange(ProfileValue, MIN_PROFILE, MAX_PROFILE, Profile) and
+       ParseRange(ActionValue, MIN_ACTION, MAX_ACTION, Action) then
+      FirewallResult := HResultToErrorCode(FirewallControl.AdvAddRule(Name,
+                                                                      Description,
+                                                                      NET_FW_IP_PROTOCOL(Protocol),
+                                                                      NET_FW_RULE_DIRECTION(Direction),
+                                                                      Enabled,
+                                                                      NET_FW_PROFILE_TYPE2(Profile),
+                                                                      NET_FW_ACTION(Action),
+                                                                      ApplicationName,
+                                                                      ServiceName,
+                                                                      IcmpTypesAndCodes,
+                                                                      Group,
+                                                                      LocalPorts,
+                                                                      RemotePorts,
+                                                                      LocalAddress,
+                                                                      RemoteAddress))
+    else
+      FirewallResult := ERROR_INVALID_PARAMETER;
+  except
+    FirewallResult := ExceptionErrorCode;
+  end;
+
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure AdvRemoveRule(const hwndParent: HWND; const string_size: integer;
   const variables: PChar; const stacktop: pointer); cdecl;
 var
   Name: String;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
   Name := PopString;
 
-  FirewallResult := ResultToStr(FirewallControl.AdvRemoveRule(Name) = 0);
-  PushString(FirewallResult);
+  try
+    FirewallResult := HResultToErrorCode(FirewallControl.AdvRemoveRule(Name));
+  except
+    FirewallResult := ExceptionErrorCode;
+  end;
+
+  PushString(IntToStr(FirewallResult));
 end;
 
 procedure AdvExistsRule(const hwndParent: HWND; const string_size: integer;
@@ -586,15 +813,44 @@ procedure AdvExistsRule(const hwndParent: HWND; const string_size: integer;
 var
   Name: String;
   Exists: Boolean;
-  FirewallResult: String;
+  FirewallResult: Integer;
 begin
   Init(hwndParent, string_size, variables, stacktop);
 
   Name := PopString;
+  Exists := False;
 
-  FirewallResult := ResultToStr(FirewallControl.AdvExistsRule(Name, Exists) = 0);
+  try
+    FirewallResult := HResultToErrorCode(FirewallControl.AdvExistsRule(Name, Exists));
+  except
+    Exists := False;
+    FirewallResult := ExceptionErrorCode;
+  end;
+
   PushString(BoolToStr(Exists));
-  PushString(FirewallResult);
+  PushString(IntToStr(FirewallResult));
+end;
+
+procedure GetErrorMessage(const hwndParent: HWND; const string_size: integer;
+  const variables: PChar; const stacktop: pointer); cdecl;
+var
+  ErrorCodeValue: String;
+  ErrorCode: Int64;
+  ErrorMessage: String;
+begin
+  Init(hwndParent, string_size, variables, stacktop);
+
+  ErrorCodeValue := PopString;
+  ErrorMessage := '';
+
+  try
+    if ParseInt64(ErrorCodeValue, ErrorCode) and (ErrorCode >= Low(Integer)) and (ErrorCode <= High(DWORD)) then
+      ErrorMessage := SysErrorMessage(Integer(ErrorCode));
+  except
+    ErrorMessage := '';
+  end;
+
+  PushString(ErrorMessage);
 end;
 
 exports AddPort;
@@ -630,5 +886,6 @@ exports IsIcmpTypeAllowed;
 exports AdvAddRule;
 exports AdvRemoveRule;
 exports AdvExistsRule;
+exports GetErrorMessage;
 
 end.
