@@ -13,7 +13,7 @@ set "UNICODE_PACKAGE=%DIST_DIR%\%PACKAGE_NAME%_%VERSION%_Unicode.zip"
 set "RELEASE_NOTES=%DIST_DIR%\release-notes-%VERSION%.md"
 
 if "%VERSION%"=="" (
-  echo Usage: release.bat version, for example: release.bat 2.0
+  echo Usage: release.bat version, for example: release.bat 1.22
   goto failed
 )
 
