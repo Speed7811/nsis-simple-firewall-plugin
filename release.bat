@@ -12,7 +12,6 @@ if "%VERSION%"=="" set /p "VERSION=Version (empty to cancel): "
 if "%VERSION%"=="" exit /b 0
 set "ANSI_PACKAGE=%DIST_DIR%\%PACKAGE_NAME%_%VERSION%_ANSI.zip"
 set "UNICODE_PACKAGE=%DIST_DIR%\%PACKAGE_NAME%_%VERSION%_Unicode.zip"
-set "RELEASE_NOTES=%DIST_DIR%\release-notes-%VERSION%.md"
 
 if not "%~2"=="elevated" (
   net session >nul 2>&1
@@ -58,7 +57,6 @@ tar -t -f "%UNICODE_PACKAGE%"
 echo.
 echo Created "%ANSI_PACKAGE%"
 echo Created "%UNICODE_PACKAGE%"
-if not exist "%RELEASE_NOTES%" echo Release notes missing: "%RELEASE_NOTES%"
 
 if "%~2"=="elevated" pause
 exit /b 0
